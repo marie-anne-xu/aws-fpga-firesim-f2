@@ -207,7 +207,8 @@ print "Reading user constraints"
 
 read_xdc [ list \
   ${constraints_dir}/cl_synth_user.xdc \
-  ${constraints_dir}/cl_timing_user.xdc
+  ${constraints_dir}/cl_timing_user.xdc \
+  ${CL_DIR}/design/FireSim-generated.synthesis.xdc
 ]
 
 set_property PROCESSING_ORDER LATE [get_files cl_synth_user.xdc]
