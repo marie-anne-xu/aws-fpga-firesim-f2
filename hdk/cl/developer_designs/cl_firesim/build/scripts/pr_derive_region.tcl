@@ -22,7 +22,8 @@ proc pr_region_capacity {crs allowed} {
                 if {![string match WRAPPER/CL/* $n] || [string match WRAPPER/CL/SH_DDR/* $n]} { incr bad }
             }
         }
-        incr br [llength [get_sites -quiet -of_objects $crobj -filter {SITE_TYPE == RAMB36}]]
+        # By name: an empty RAMB36 site's SITE_TYPE is RAMBFIFO36, so SITE_TYPE == RAMB36 counted only used sites.
+        incr br [llength [get_sites -quiet -of_objects $crobj -filter {NAME =~ RAMB36_*}]]
         incr ds [llength [get_sites -quiet -of_objects $crobj -filter {SITE_TYPE == DSP48E2}]]
     }
     return [list $sl $sm $br $ds $bad $out [dict size $slrs]]
@@ -76,9 +77,11 @@ proc pr_derive_region {rp needs {margin 3.0} {min_slices 3000} {max_crs 4}} {
     foreach s [get_sites -of_objects [get_pblocks pblock_CL]] { dict set allowed [get_property NAME $s] 1 }
     lassign [pr_cr_xy $dom] dx dy
     set best {}
+    # Fewest clock regions rank first, so stop at the first size with a legal rectangle.
+    for {set ncr 1} {$ncr <= $max_crs && ![llength $best]} {incr ncr} {
     foreach wdt {1 2 3 4} {
         foreach hgt {1 2 3 4} {
-            if {$wdt * $hgt > $max_crs} continue
+            if {$wdt * $hgt != $ncr} continue
             for {set x0 [expr {$dx - $wdt + 1}]} {$x0 <= $dx} {incr x0} {
                 for {set y0 [expr {$dy - $hgt + 1}]} {$y0 <= $dy} {incr y0} {
                     if {$x0 < 0 || $y0 < 0} continue
@@ -109,6 +112,7 @@ proc pr_derive_region {rp needs {margin 3.0} {min_slices 3000} {max_crs 4}} {
             }
         }
     }
+    }
     if {![llength $best]} { error "PR region: no legal candidate around $dom (raise max_crs or check needs)" }
     # rank: fewest clock regions, then most RM cells already inside, then nearest the neighbour centroid
     set best_sorted [lsort -command {apply {{a b} {
@@ -125,6 +129,7 @@ if {[info exists argv] && [llength $argv] == 3 && ![llength [get_designs -quiet]
     open_checkpoint $dcp
     opt_design
     place_design -directive Quick
-    set region [pr_derive_region $rp [pr_rm_needs $rp]]
+    # Up to 12 clock regions: an automatically chosen RP can be larger than the prefetcher (e.g. bpd needs 6).
+    set region [pr_derive_region $rp [pr_rm_needs $rp] 3.0 3000 12]
     set fh [open $out_file w]; puts $fh $region; close $fh
 }

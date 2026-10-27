@@ -2,6 +2,7 @@
 # a separate export (the nested base stays the child base) and pr_verify it against the AWS shell.
 set scripts_dir [file dirname [file normalize [info script]]]
 source ${scripts_dir}/pr_utils.tcl
+source ${scripts_dir}/pr_clock_antennas.tcl
 set opts [pr_parse_args $argv {base_dcp output_dcp} {shell_dcp}]
 set base_dcp [dict get $opts base_dcp]
 set output_dcp [dict get $opts output_dcp]
@@ -44,6 +45,8 @@ foreach child $children {
 }
 puts "PR: cleared $cleared stale partition-pin properties on former nested RP pins"
 
+# Recombine can leave antenna stubs on the CL clock (clockBridge_clocks_0_buffer_O; DFX/p1_base2).
+pr_repair_clock_antennas
 pr_check_routed "recombined AWS export"
 pr_check_timing_met "recombined AWS export"
 pr_check_hdpr_drc "recombined AWS export" [file rootname $output_dcp].hdpr_drc.rpt

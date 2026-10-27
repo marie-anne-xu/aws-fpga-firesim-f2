@@ -8,6 +8,7 @@
 set script_start_time [clock seconds]
 set scripts_dir [file dirname [file normalize [info script]]]
 source ${scripts_dir}/pr_utils.tcl
+source ${scripts_dir}/pr_clock_antennas.tcl
 # PR_TIME <step> <seconds> lines for the build log.
 proc pr_t {step script} {
     set t0 [clock milliseconds]
@@ -159,6 +160,8 @@ foreach p [get_pins -quiet -of_objects [get_cells $pr_partition_path]] {
     }
 }
 puts "PR: cleared $cleared stale partition-pin properties on former nested RP pins"
+# Recombine can leave antenna stubs on the CL clock (clockBridge_clocks_0_buffer_O; DFX/p1_base2).
+pr_repair_clock_antennas
 pr_check_routed "recombined AWS export"
 pr_check_timing_met "recombined AWS export"
 pr_check_hdpr_drc "recombined AWS export" [file rootname $aws_dcp].hdpr_drc.rpt

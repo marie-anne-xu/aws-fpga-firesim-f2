@@ -9,6 +9,7 @@ set scripts_dir [file dirname [file normalize [info script]]]
 source ${scripts_dir}/pr_utils.tcl
 source ${scripts_dir}/pr_ddr_placement.tcl
 source ${scripts_dir}/pr_nested_impl.tcl
+source ${scripts_dir}/pr_load_holders.tcl
 
 set opts [pr_parse_args $argv {cl_dir build_tag pr_module_name} {cl_name clock_recipes output_dir}]
 set CL_DIR    [dict get $opts cl_dir]
@@ -45,6 +46,13 @@ foreach f [list $routed_dcp $shell_dcp] {
 # a. clean placed CL cell from the routed parent
 puts "PR: opening pass-1 routed checkpoint $routed_dcp"
 open_checkpoint $routed_dcp
+
+# Pass 1 missed timing: post-route phys_opt on the still-flat parent before its placement and routing are frozen
+# for pass 2 (DFX/p1_base: -0.228 -> +0.111 ns on an SH_DDR write-data path, trial DFX/p1_physopt).
+if {[get_property SLACK [get_timing_paths -max_paths 1 -nworst 1 -setup]] < 0} {
+    phys_opt_design -directive AggressiveExplore
+    puts "PR: pass-1 post-route phys_opt: WNS=[get_property SLACK [get_timing_paths -max_paths 1 -nworst 1 -setup]]"
+}
 
 set rp_cells [get_cells -hierarchical -filter "REF_NAME == $PR_MODULE" -quiet]
 if {[llength $rp_cells] != 1} {

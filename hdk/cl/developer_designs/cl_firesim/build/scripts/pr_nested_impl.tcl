@@ -331,6 +331,7 @@ proc pr_route_rp {rp pblock} {
     if {[llength $st]} { set_property IS_ROUTE_FIXED 1 $st }
     puts "PR: fixed [llength $st] routed static nets; unrouted static signal nets=[llength $xun]"
     pr_release_rp_edge_gnd $rp $pblock
+    if {[llength [info procs pr_release_load_holders]]} { pr_release_load_holders $rp }
     pr_const_rp_repair $rp $pblock pre_route
     if {[catch {route_design} e]} {
         puts "PR: route_design failed, retrying once after releasing unfixed conflicts: [string range $e 0 400]"
