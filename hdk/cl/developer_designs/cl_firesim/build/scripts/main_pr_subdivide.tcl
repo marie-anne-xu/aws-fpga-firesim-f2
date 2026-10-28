@@ -10,6 +10,7 @@ source ${scripts_dir}/pr_utils.tcl
 source ${scripts_dir}/pr_ddr_placement.tcl
 source ${scripts_dir}/pr_nested_impl.tcl
 source ${scripts_dir}/pr_load_holders.tcl
+source ${scripts_dir}/pr_const_inputs.tcl
 
 set opts [pr_parse_args $argv {cl_dir build_tag pr_module_name} {cl_name clock_recipes output_dir}]
 set CL_DIR    [dict get $opts cl_dir]
@@ -73,6 +74,9 @@ puts "PR: parent RP primitives placed=$rp_placed"
 set cell_dcp  ${output_dir}/${CL}.${TAG}.pr_cl_cell.dcp
 set clean_dcp ${output_dir}/${CL}.${TAG}.pr_cl_clean.dcp
 pr_write_clean_cl_cell $cell_dcp $clean_dcp
+open_checkpoint $clean_dcp
+if {[pr_fix_const_rp_inputs [string range $rp_path [string length WRAPPER/CL/] end]] > 0} { write_checkpoint -force $clean_dcp }
+close_design
 
 # b. subdivide inside the locked AWS shell
 puts "PR: opening AWS shell $shell_dcp"
@@ -101,7 +105,7 @@ foreach clk {clk_core clk_spi} {
 }
 
 # c. freeze static, implement the RP only
-set rp_pblock [pr_make_rp_pblock $rp_path $REGION]
+set rp_pblock [pr_moat_rp_pblock $rp_path [pr_make_rp_pblock $rp_path $REGION]]
 pr_lock_static_lut_pins $rp_path
 pr_lock_ddr_placement
 pr_unplace_partial_macros $rp_path

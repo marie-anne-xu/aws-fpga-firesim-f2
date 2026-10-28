@@ -43,6 +43,53 @@ proc pr_make_rp_pblock {rp region} {
     return $pb
 }
 
+# Shrink the RP pblock to site ranges $ky INT rows / $kx INT columns inside pass 1's reservation, so the RP edge no
+# longer abuts static cells: static loads one row outside a reservation-sized RP were reachable only through
+# edge-crossing INT nodes, illegal under CONTAIN_ROUTING (build AR/ar_b3, Route 35-534 on 2 bpd boundary nets).
+# The reservation is static-empty, so the ring stays free for PartPin and static routes. Rebuilt from the snapped
+# DERIVED_RANGES when snapping trims it (otherwise the placer uses GRID_RANGES: HDPR-29).
+proc pr_moat_rp_pblock {rp pblock {ky 5} {kx 2}} {
+    lassign [pr_rp_int_box $pblock] x0 x1 y0 y1
+    set ix0 [expr {$x0 + $kx}]; set ix1 [expr {$x1 - $kx}]; set iy0 [expr {$y0 + $ky}]; set iy1 [expr {$y1 - $ky}]
+    set ranges {}
+    foreach {pfx filt} {SLICE {SITE_TYPE =~ SLICE*} RAMB36 {NAME =~ RAMB36_*} RAMB18 {NAME =~ RAMB18_*} DSP48E2 {NAME =~ DSP48E2_*}} {
+        set xs {}; set ys {}
+        # BRAM/DSP tiles span 5 INT rows from their base row
+        set th [expr {$pfx eq "SLICE" ? 0 : 4}]
+        foreach s [get_sites -quiet -of_objects [get_pblocks $pblock] -filter $filt] {
+            if {![regexp {_X(\d+)Y(\d+)$} [get_property NAME [get_tiles -of_objects $s]] -> tx ty]} continue
+            if {$tx < $ix0 || $tx > $ix1 || $ty < $iy0 || $ty + $th > $iy1} continue
+            regexp {_X(\d+)Y(\d+)$} [get_property NAME $s] -> sx sy
+            lappend xs $sx; lappend ys $sy
+        }
+        if {![llength $xs]} continue
+        lappend ranges "${pfx}_X[tcl::mathfunc::min {*}$xs]Y[tcl::mathfunc::min {*}$ys]:${pfx}_X[tcl::mathfunc::max {*}$xs]Y[tcl::mathfunc::max {*}$ys]"
+    }
+    puts "PR: RP moat $ky rows / $kx cols inside INT X$x0..$x1 Y$y0..$y1"
+    set pb [pr_make_rp_pblock $rp $ranges]
+    set der {}
+    foreach r [get_property DERIVED_RANGES $pb] { if {![string match HARD_SYNC_* $r] && ![string match LAGUNA_* $r]} { lappend der $r } }
+    if {[lsort $der] ne [lsort [get_property GRID_RANGES $pb]]} { set pb [pr_make_rp_pblock $rp $der] }
+    set nst [get_cells -quiet -of_objects [get_sites -of_objects $pb] -filter "NAME !~ $rp/*"]
+    if {[llength $nst]} { error "PR: [llength $nst] static cells inside the moated RP pblock" }
+    pr_unplace_rp_carry $rp
+    return $pb
+}
+
+# Unplace every RP CARRY8 with its slice-mates. Carry cascades cut by a new RP edge keep their in-pblock members'
+# pass-1 placement, and the CARRY shape pulls the rest one row outside the pblock (AR/moat2..7: 83 cells at the
+# rows just outside, HDPR-29 / Shape Builder 18-150).
+proc pr_unplace_rp_carry {rp} {
+    set carry [get_cells -quiet -hierarchical -filter "REF_NAME == CARRY8 && STATUS != UNPLACED && NAME =~ $rp/*"]
+    set cells [filter -quiet [get_cells -quiet -of_objects [get_sites -quiet -of_objects $carry]] "NAME =~ $rp/*"]
+    if {[llength $cells]} {
+        set fx [filter -quiet $cells {IS_LOC_FIXED || IS_BEL_FIXED}]
+        if {[llength $fx]} { set_property IS_BEL_FIXED 0 $fx; set_property IS_LOC_FIXED 0 $fx }
+        unplace_cell $cells
+    }
+    puts "PR: unplaced [llength $carry] RP CARRY8 with slice-mates ([llength $cells] cells)"
+}
+
 # Current LUT input-pin -> BEL-pin map as a LOCK_PINS value, or "" if ambiguous.
 proc pr_lut_lock_str {c} {
     set m {}
@@ -337,6 +384,7 @@ proc pr_route_rp {rp pblock} {
         puts "PR: route_design failed, retrying once after releasing unfixed conflicts: [string range $e 0 400]"
         set cn [get_nets -quiet -hierarchical -top_net_of_hierarchical_group -filter {ROUTE_STATUS == CONFLICTS && IS_ROUTE_FIXED == 0}]
         if {[llength $cn]} { route_design -unroute -nets $cn }
+        if {[llength [info procs pr_unfix_edge_static]]} { pr_unfix_edge_static $rp $pblock }
         pr_const_rp_repair $rp $pblock retry
         route_design
     }
