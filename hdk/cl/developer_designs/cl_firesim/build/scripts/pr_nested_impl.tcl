@@ -22,33 +22,86 @@ proc pr_write_clean_cl_cell {cell_dcp clean_dcp} {
     close_design
 }
 
-proc pr_make_rp_pblock {rp region} {
+# RP i of several gets pblock_pr_region_<i> (pass 1 reserved pblock_rp_seed_<i>).
+proc pr_make_rp_pblock {rp region {idx 0}} {
     foreach rng $region {
-        foreach grp {pblock_CL_SLR0 pblock_CL_SLR1 pblock_CL_SLR2} {
-            if {[llength [get_pblocks -quiet $grp]]} { resize_pblock $grp -remove $rng }
-        }
+        foreach grp [get_pblocks -quiet pblock_CL_SLR*] { resize_pblock $grp -remove $rng }
     }
-    foreach old {pblock_prefetcher_seed pblock_pr_region_0} {
+    foreach old [list pblock_rp_seed_$idx pblock_pr_region_$idx] {
         if {[llength [get_pblocks -quiet $old]]} { delete_pblocks [get_pblocks $old] }
     }
     # Parent is ROOT (HDPR-2). EXCLUDE_PLACEMENT and CONTAIN_ROUTING are required.
     # RESET_AFTER_RECONFIG is not supported on this device (HDPR-32).
-    set pb [create_pblock pblock_pr_region_0]
+    set pb [create_pblock pblock_pr_region_$idx]
     foreach rng $region { resize_pblock $pb -add $rng }
     set_property SNAPPING_MODE ON       $pb
     set_property EXCLUDE_PLACEMENT true $pb
     set_property CONTAIN_ROUTING true   $pb
     add_cells_to_pblock $pb [get_cells $rp] -clear_locs
-    puts "PR: pblock_pr_region_0 = $region"
+    puts "PR: pblock_pr_region_$idx = $region"
     return $pb
 }
 
 # Shrink the RP pblock to site ranges $ky INT rows / $kx INT columns inside pass 1's reservation, so the RP edge no
 # longer abuts static cells: static loads one row outside a reservation-sized RP were reachable only through
-# edge-crossing INT nodes, illegal under CONTAIN_ROUTING (build AR/ar_b3, Route 35-534 on 2 bpd boundary nets).
+# edge-crossing INT nodes, illegal under CONTAIN_ROUTING (Route 35-534 on boundary nets).
 # The reservation is static-empty, so the ring stays free for PartPin and static routes. Rebuilt from the snapped
 # DERIVED_RANGES when snapping trims it (otherwise the placer uses GRID_RANGES: HDPR-29).
+# Non-rectangular RP regions (several CLOCKREGION rectangles from pr_derive_region.tcl). ::PR_RP_SHAPE(<pblock>) holds
+# the INT-tile footprint of a non-rectangular moated RP pblock; procs that use the RP's INT box use it instead.
+# Clock regions of a pblock whose GRID_RANGES are all CLOCKREGION ranges, else {}.
+proc pr_region_crs {pblock} {
+    set crs {}
+    foreach r [get_property GRID_RANGES [get_pblocks $pblock]] {
+        if {![regexp {^CLOCKREGION_X(\d+)Y(\d+):CLOCKREGION_X(\d+)Y(\d+)$} $r -> a b c d]} { return {} }
+        for {set x [expr {min($a,$c)}]} {$x <= max($a,$c)} {incr x} { for {set y [expr {min($b,$d)}]} {$y <= max($b,$d)} {incr y} { lappend crs X${x}Y${y} } }
+    }
+    return [lsort -unique $crs]
+}
+# 1 if the pblock is a CLOCKREGION union that is not a rectangle.
+proc pr_region_nonrect {pblock} {
+    set crs [pr_region_crs $pblock]
+    if {[llength $crs] < 3} { return 0 }
+    set xs {}; set ys {}
+    foreach cr $crs { regexp {X(\d+)Y(\d+)} $cr -> x y; lappend xs $x; lappend ys $y }
+    set n [expr {([tcl::mathfunc::max {*}$xs]-[tcl::mathfunc::min {*}$xs]+1) * ([tcl::mathfunc::max {*}$ys]-[tcl::mathfunc::min {*}$ys]+1)}]
+    return [expr {$n != [llength $crs]}]
+}
+# INT-tile footprint of a pblock: dict "x,y" (CLE tile X/Y = INT X/Y; BRAM/DSP tiles span 5 INT rows).
+proc pr_pblock_tiles {pblock} {
+    set fp [dict create]
+    foreach s [get_sites -quiet -of_objects [get_pblocks $pblock] -filter {SITE_TYPE =~ SLICE* || NAME =~ RAMB36_* || NAME =~ DSP48E2_*}] {
+        if {![regexp {_X(\d+)Y(\d+)$} [get_property NAME [get_tiles -of_objects $s]] -> tx ty]} continue
+        set th [expr {[string match SLICE* [get_property NAME $s]] ? 0 : 4}]
+        for {set y $ty} {$y <= $ty + $th} {incr y} { dict set fp "$tx,$y" 1 }
+    }
+    return $fp
+}
+# Site coordinates {x y ...} of one site type -> ranges (column runs; equal runs in consecutive columns merged).
+proc pr_sites_to_ranges {pfx xy} {
+    set cols [dict create]
+    foreach {x y} $xy { dict lappend cols $x $y }
+    set rects {}
+    foreach x [lsort -integer [dict keys $cols]] {
+        set ys [lsort -integer -unique [dict get $cols $x]]
+        set runs {}; set y0 [lindex $ys 0]; set yp $y0
+        foreach y [lrange $ys 1 end] { if {$y != $yp + 1} { lappend runs [list $y0 $yp]; set y0 $y }; set yp $y }
+        lappend runs [list $y0 $yp]
+        foreach r $runs {
+            lassign $r a b; set merged 0
+            for {set i 0} {$i < [llength $rects]} {incr i} {
+                lassign [lindex $rects $i] rx0 rx1 ry0 ry1
+                if {$ry0 == $a && $ry1 == $b && $rx1 == $x - 1} { lset rects $i [list $rx0 $x $a $b]; set merged 1; break }
+            }
+            if {!$merged} { lappend rects [list $x $x $a $b] }
+        }
+    }
+    set out {}
+    foreach r $rects { lassign $r x0 x1 y0 y1; lappend out ${pfx}_X${x0}Y${y0}:${pfx}_X${x1}Y${y1} }
+    return $out
+}
 proc pr_moat_rp_pblock {rp pblock {ky 5} {kx 2}} {
+    if {[pr_region_nonrect $pblock]} { return [pr_moat_rp_pblock_shape $rp $pblock $ky $kx] }
     lassign [pr_rp_int_box $pblock] x0 x1 y0 y1
     set ix0 [expr {$x0 + $kx}]; set ix1 [expr {$x1 - $kx}]; set iy0 [expr {$y0 + $ky}]; set iy1 [expr {$y1 - $ky}]
     set ranges {}
@@ -66,19 +119,53 @@ proc pr_moat_rp_pblock {rp pblock {ky 5} {kx 2}} {
         lappend ranges "${pfx}_X[tcl::mathfunc::min {*}$xs]Y[tcl::mathfunc::min {*}$ys]:${pfx}_X[tcl::mathfunc::max {*}$xs]Y[tcl::mathfunc::max {*}$ys]"
     }
     puts "PR: RP moat $ky rows / $kx cols inside INT X$x0..$x1 Y$y0..$y1"
-    set pb [pr_make_rp_pblock $rp $ranges]
+    set idx 0; regexp {_(\d+)$} $pblock -> idx
+    set pb [pr_make_rp_pblock $rp $ranges $idx]
     set der {}
     foreach r [get_property DERIVED_RANGES $pb] { if {![string match HARD_SYNC_* $r] && ![string match LAGUNA_* $r]} { lappend der $r } }
-    if {[lsort $der] ne [lsort [get_property GRID_RANGES $pb]]} { set pb [pr_make_rp_pblock $rp $der] }
+    if {[lsort $der] ne [lsort [get_property GRID_RANGES $pb]]} { set pb [pr_make_rp_pblock $rp $der $idx] }
     set nst [get_cells -quiet -of_objects [get_sites -of_objects $pb] -filter "NAME !~ $rp/*"]
     if {[llength $nst]} { error "PR: [llength $nst] static cells inside the moated RP pblock" }
     pr_unplace_rp_carry $rp
     return $pb
 }
 
+# Non-rectangular moat: keep a site only if every INT tile within $kx columns / $ky rows of it is in the reserved
+# region's footprint (an erosion of the shape, so concave corners get the moat too).
+proc pr_moat_rp_pblock_shape {rp pblock ky kx} {
+    set fp [pr_pblock_tiles $pblock]
+    set ranges {}
+    foreach {pfx filt} {SLICE {SITE_TYPE =~ SLICE*} RAMB36 {NAME =~ RAMB36_*} RAMB18 {NAME =~ RAMB18_*} DSP48E2 {NAME =~ DSP48E2_*}} {
+        set th [expr {$pfx eq "SLICE" ? 0 : 4}]
+        set xy {}
+        foreach s [get_sites -quiet -of_objects [get_pblocks $pblock] -filter $filt] {
+            if {![regexp {_X(\d+)Y(\d+)$} [get_property NAME [get_tiles -of_objects $s]] -> tx ty]} continue
+            set ok 1
+            for {set x [expr {$tx-$kx}]} {$x <= $tx+$kx && $ok} {incr x} {
+                for {set y [expr {$ty-$ky}]} {$y <= $ty+$th+$ky} {incr y} { if {![dict exists $fp "$x,$y"]} { set ok 0; break } }
+            }
+            if {!$ok} continue
+            regexp {_X(\d+)Y(\d+)$} [get_property NAME $s] -> sx sy
+            lappend xy $sx $sy
+        }
+        if {[llength $xy]} { lappend ranges {*}[pr_sites_to_ranges $pfx $xy] }
+    }
+    puts "PR: RP moat $ky rows / $kx cols inside non-rectangular region [get_property GRID_RANGES [get_pblocks $pblock]] ([llength $ranges] ranges)"
+    set idx 0; regexp {_(\d+)$} $pblock -> idx
+    set pb [pr_make_rp_pblock $rp $ranges $idx]
+    set der {}
+    foreach r [get_property DERIVED_RANGES $pb] { if {![string match HARD_SYNC_* $r] && ![string match LAGUNA_* $r]} { lappend der $r } }
+    if {[lsort $der] ne [lsort [get_property GRID_RANGES $pb]]} { set pb [pr_make_rp_pblock $rp $der $idx] }
+    set nst [get_cells -quiet -of_objects [get_sites -of_objects $pb] -filter "NAME !~ $rp/*"]
+    if {[llength $nst]} { error "PR: [llength $nst] static cells inside the moated RP pblock" }
+    set ::PR_RP_SHAPE([get_property NAME $pb]) [pr_pblock_tiles $pb]
+    puts "PR: [get_property NAME $pb] non-rectangular footprint: [dict size $::PR_RP_SHAPE([get_property NAME $pb])] INT tiles"
+    pr_unplace_rp_carry $rp
+    return $pb
+}
+
 # Unplace every RP CARRY8 with its slice-mates. Carry cascades cut by a new RP edge keep their in-pblock members'
-# pass-1 placement, and the CARRY shape pulls the rest one row outside the pblock (AR/moat2..7: 83 cells at the
-# rows just outside, HDPR-29 / Shape Builder 18-150).
+# pass-1 placement, and the CARRY shape pulls the rest one row outside the pblock (HDPR-29 / Shape Builder 18-150).
 proc pr_unplace_rp_carry {rp} {
     set carry [get_cells -quiet -hierarchical -filter "REF_NAME == CARRY8 && STATUS != UNPLACED && NAME =~ $rp/*"]
     set cells [filter -quiet [get_cells -quiet -of_objects [get_sites -quiet -of_objects $carry]] "NAME =~ $rp/*"]
@@ -227,6 +314,12 @@ proc pr_set_partpin_ranges {rp pblock} {
 
 # Unroute any static GND/VCC route that crosses the RP region (18-5228).
 proc pr_const_nets_in_rp {pblock} {
+    set pn [get_property NAME [get_pblocks $pblock]]
+    if {[info exists ::PR_RP_SHAPE($pn)]} {
+        set names {}; foreach k [dict keys $::PR_RP_SHAPE($pn)] { lassign [split $k ,] x y; lappend names INT_X${x}Y${y} }
+        set nodes [get_nodes -quiet -of_objects [get_tiles -quiet $names]]
+        return [filter -quiet [get_nets -quiet -of_objects $nodes] {TYPE == POWER || TYPE == GROUND}]
+    }
     set xs {}; set ys {}
     foreach t [get_tiles -quiet -of_objects [get_sites -quiet -of_objects [get_pblocks $pblock]]] {
         if {[regexp {_X(\d+)Y(\d+)$} [get_property NAME $t] -> x y]} { lappend xs $x; lappend ys $y }
@@ -258,7 +351,17 @@ proc pr_rp_int_box {pblock} {
     }
     return [list [tcl::mathfunc::min {*}$xs] [tcl::mathfunc::max {*}$xs] [tcl::mathfunc::min {*}$ys] [tcl::mathfunc::max {*}$ys]]
 }
+# Box for membership tests: the INT bounding box, or {S <footprint>} for a non-rectangular RP.
+proc pr_rp_area {pblock} {
+    set pn [get_property NAME [get_pblocks $pblock]]
+    if {[info exists ::PR_RP_SHAPE($pn)]} { return [list S $::PR_RP_SHAPE($pn)] }
+    return [pr_rp_int_box $pblock]
+}
 proc pr_in_box {name box} {
+    if {[lindex $box 0] eq "S"} {
+        if {![regexp {^INT_X(\d+)Y(\d+)$} $name -> x y]} { return 0 }
+        return [dict exists [lindex $box 1] "$x,$y"]
+    }
     lassign $box x0 x1 y0 y1
     if {![regexp {^INT_X(\d+)Y(\d+)$} $name -> x y]} { return 0 }
     return [expr {$x >= $x0 && $x <= $x1 && $y >= $y0 && $y <= $y1}]
@@ -284,10 +387,10 @@ proc pr_releasable {nets rp box {check_box 1}} {
 }
 proc pr_release_rp_edge_gnd {rp pblock {band 2} {fx 2} {fy 4}} {
     set t0 [clock seconds]
-    set box [pr_rp_int_box $pblock]
-    set xs {}; set ys {}
+    set box [pr_rp_area $pblock]
+    set xs {}; set ys {}; set inpb [dict create]
     foreach s [get_sites -quiet -of_objects [get_pblocks $pblock] -filter {SITE_TYPE =~ SLICE*}] {
-        if {[regexp {SLICE_X(\d+)Y(\d+)} [get_property NAME $s] -> x y]} { lappend xs $x; lappend ys $y }
+        if {[regexp {SLICE_X(\d+)Y(\d+)} [get_property NAME $s] -> x y]} { lappend xs $x; lappend ys $y; dict set inpb "$x,$y" 1 }
     }
     set x0 [tcl::mathfunc::min {*}$xs]; set x1 [tcl::mathfunc::max {*}$xs]
     set y0 [tcl::mathfunc::min {*}$ys]; set y1 [tcl::mathfunc::max {*}$ys]
@@ -297,6 +400,27 @@ proc pr_release_rp_edge_gnd {rp pblock {band 2} {fx 2} {fy 4}} {
     }
     for {set x [expr {$x0-$band}]} {$x <= $x1+$band} {incr x} {
         for {set d 1} {$d <= $band} {incr d} { lappend names SLICE_X${x}Y[expr {$y0-$d}] SLICE_X${x}Y[expr {$y1+$d}] }
+    }
+    # Static notch/moat columns inside the RP's slice range (e.g. a static CARRY8 DI tied to GND, Route 35-7).
+    if {[lindex $box 0] ne "S"} {
+        for {set x $x0} {$x <= $x1} {incr x} {
+            for {set y $y0} {$y <= $y1} {incr y} { if {![dict exists $inpb "$x,$y"]} { lappend names SLICE_X${x}Y$y } }
+        }
+    } else {
+        # Non-rectangular: the bounding-box ring above misses concave edges, and the bounding box holds static area.
+        # Use slices within $band of an RP slice, plus static slices whose INT tile is in the RP footprint.
+        set names {}
+        foreach k [dict keys $inpb] {
+            lassign [split $k ,] x y
+            for {set dx -$band} {$dx <= $band} {incr dx} { for {set dy -$band} {$dy <= $band} {incr dy} {
+                if {![dict exists $inpb "[expr {$x+$dx}],[expr {$y+$dy}]"]} { lappend names SLICE_X[expr {$x+$dx}]Y[expr {$y+$dy}] }
+            } }
+        }
+        set crs [get_clock_regions -quiet -of_objects [get_sites -quiet -of_objects [get_pblocks $pblock] -filter {SITE_TYPE =~ SLICE*}]]
+        foreach s [get_sites -quiet -of_objects $crs -filter {SITE_TYPE =~ SLICE*}] {
+            if {![regexp {SLICE_X(\d+)Y(\d+)} [get_property NAME $s] -> x y] || [dict exists $inpb "$x,$y"]} continue
+            if {[regexp {_X(\d+)Y(\d+)$} [get_property NAME [get_tiles -of_objects $s]] -> tx ty] && [dict exists [lindex $box 1] "$tx,$ty"]} { lappend names [get_property NAME $s] }
+        }
     }
     set sites [get_sites -quiet [lsort -unique $names]]
     set nload 0; set nblocked 0; set hold {}; set ints {}
@@ -347,7 +471,7 @@ proc pr_release_rp_edge_gnd {rp pblock {band 2} {fx 2} {fy 4}} {
         if {[llength $fx_]} { set_property IS_ROUTE_FIXED 0 $fx_; incr f [llength $fx_] }
     }
     if {[llength $unets]} { route_design -unroute -nets $unets }
-    puts "PR: rp-edge GND release: RP slices X$x0..$x1 Y$y0..$y1 INT box $box band=$band edge sites=[llength $sites] static GND loads=$nload blocked=$nblocked unrouted=[llength $unets] unfixed=$f ([expr {[clock seconds]-$t0}]s)"
+    puts "PR: rp-edge GND release: RP slices X$x0..$x1 Y$y0..$y1 INT box [expr {[lindex $box 0] eq "S" ? "non-rectangular ([dict size [lindex $box 1]] tiles)" : $box}] band=$band edge sites=[llength $sites] static GND loads=$nload blocked=$nblocked unrouted=[llength $unets] unfixed=$f ([expr {[clock seconds]-$t0}]s)"
     return [llength $unets]
 }
 

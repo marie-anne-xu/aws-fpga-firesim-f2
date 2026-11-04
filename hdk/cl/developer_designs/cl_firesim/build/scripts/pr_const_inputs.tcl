@@ -1,11 +1,11 @@
 # RP input pins tied to a static constant: pass-2 route then ends in Constraints 18-1000 on AWS shell nets (the router
-# re-programs GND tie-offs in shell slices; lane D pf3c_canon, MRP l2, AR moat8 on bpd io_update_bits_cfi_is_jalr).
+# re-programs GND tie-offs in shell slices).
 # Give each such pin its own static LUT1 driver (INIT matches the constant) so no constant net crosses the partition
-# boundary. Call on the standalone clean CL cell, before pr_subdivide. From lane D pr_depth.tcl.
+# boundary. Call on the standalone clean CL cell, before pr_subdivide.
 proc pr_fix_const_rp_inputs {cell} {
     # One static LUT1 driver per pin (distinct nets), and the RP-side loads of those pins are unplaced so pass-2 place
     # re-packs them. Their pass-1 packing put LUT pairs on one shared pin (legal for a single GND net); with per-pin nets
-    # that gives Route 35-557, with one shared driver net Constraints 18-1000 on it (trial D/pf3_const run1/run2).
+    # that gives Route 35-557, with one shared driver net Constraints 18-1000 on it.
     set c [get_cells $cell]
     set parent [get_property PARENT $c]
     set n 0; set loads {}

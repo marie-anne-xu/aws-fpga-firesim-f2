@@ -15,28 +15,26 @@ proc pr_reuse_guard_static {paths child} {
     }
 }
 
-# Static siblings along the RP's ancestor chain that contain LUTRAM (their placement must be kept).
-proc pr_reuse_memory_branches {container child} {
-    if {[string first ${container}/ $child] != 0} {error "PR reuse: child outside container"}
+# Static siblings along the RPs' ancestor chains that contain LUTRAM (their placement must be kept).
+# One filtered RAM query (reading REF_NAME per primitive took minutes per RP).
+proc pr_reuse_memory_branches {container children} {
     set ancestors [dict create]
-    set path $child
-    while {$path ne $container} {
-        set path [file dirname $path]
-        dict set ancestors $path 1
+    foreach child $children {
+        if {[string first ${container}/ $child] != 0} {error "PR reuse: child outside container"}
+        set path $child
+        while {$path ne $container} { set path [file dirname $path]; dict set ancestors $path 1 }
     }
     set roots [dict create]
-    foreach cell [get_cells -hierarchical -filter {IS_PRIMITIVE == 0}] {
-        set name [get_property NAME $cell]
-        if {[dict exists $ancestors [file dirname $name]] && ![dict exists $ancestors $name] && $name ne $child} {
+    foreach name [get_property NAME [get_cells -hierarchical -filter {IS_PRIMITIVE == 0}]] {
+        if {[dict exists $ancestors [file dirname $name]] && ![dict exists $ancestors $name] && $name ni $children} {
             dict set roots $name 0
         }
     }
-    foreach cell [get_cells -hierarchical -filter {IS_PRIMITIVE == 1}] {
-        set ref [get_property REF_NAME $cell]
-        if {![string match RAM* $ref] || [string match RAMB* $ref]} {continue}
-        set name [get_property NAME $cell]
-        foreach root [dict keys $roots] {
-            if {[string first ${root}/ $name] == 0} {dict incr roots $root; break}
+    foreach name [get_property NAME [get_cells -hierarchical -filter {IS_PRIMITIVE && REF_NAME =~ RAM* && REF_NAME !~ RAMB*}]] {
+        set p [file dirname $name]
+        while {$p ne "." && $p ne $container} {
+            if {[dict exists $roots $p]} { dict incr roots $p; break }
+            set p [file dirname $p]
         }
     }
     set selected {}
@@ -48,7 +46,6 @@ proc pr_reuse_memory_branches {container child} {
     set index [lsearch -exact $selected $ddr]
     if {$index >= 0} {set selected [lreplace $selected $index $index]; lappend selected $ddr}
     if {![llength $selected]} {error "PR reuse: no distributed-memory static branches"}
-    pr_reuse_guard_static $selected $child
+    foreach child $children { pr_reuse_guard_static $selected $child }
     return $selected
 }
-

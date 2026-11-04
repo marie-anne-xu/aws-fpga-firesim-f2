@@ -1,5 +1,5 @@
 # FireSim nested-DFX helpers for AWS F2. WRAPPER/CL is already AWS's partition,
-# so the prefetcher RP nests inside it; every flow ends in a routed checkpoint.
+# so FireSim's RPs nest inside it; every flow ends in a routed checkpoint.
 
 # Env set by platforms/f2/build-bitstream.sh.
 proc pr_env {name {default ""}} {
@@ -75,10 +75,10 @@ proc pr_discover_paths {module_names} {
     return $paths
 }
 
-# The user XDC's HD.RECONFIGURABLE and pblock lines must name these exactly.
+# Partition paths found at synthesis (written to pr_partition_paths.txt for pass 2 and child builds).
 proc pr_report_paths {paths} {
     puts "PR: ============================================================"
-    puts "PR: partition path(s) -- these must match the XDC exactly:"
+    puts "PR: partition path(s):"
     foreach path $paths {
         puts "PR:   $path"
     }
@@ -157,11 +157,6 @@ proc pr_check_hdpr_drc {label rpt} {
     }
     if {[llength $bad]} { error "PR: ${label} HDPR DRC violations: $bad (see $rpt)" }
     puts "PR: ${label} HDPR DRC clean ($rpt)"
-}
-
-# Nested RP region: two SLR0 clock regions unless FIRESIM_PR_NESTED_REGION is set.
-proc pr_nested_region {} {
-    return [pr_env FIRESIM_PR_NESTED_REGION {CLOCKREGION_X1Y0:CLOCKREGION_X2Y0}]
 }
 
 # The reserved RP region must be inside pblock_CL, in one SLR, and free of shell/DDR cells.

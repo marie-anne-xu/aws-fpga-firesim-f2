@@ -1,4 +1,4 @@
-# Child flow: out-of-context synthesis of the prefetcher RM (no AWS shell collateral needed).
+# Out-of-context synthesis of one RM (base and child flows; no AWS shell collateral needed).
 #   vivado -mode batch -source synth_cl_firesim_rm.tcl -tclargs --cl_dir <dir> --build_tag <tag> \
 #     --pr_module_name <mod> --frequency <mhz> [--device_type <part>]
 

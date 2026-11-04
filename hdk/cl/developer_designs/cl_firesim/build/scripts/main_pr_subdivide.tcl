@@ -1,8 +1,8 @@
-# Base flow pass 2: nested DFX. Pass 1 routed the full CL with the RP region reserved
-# (pr_seed_reservation.tcl); here pr_subdivide makes the prefetcher an RP inside WRAPPER/CL,
-# reusing pass 1's static placement/routing and implementing only the RP.
+# Base flow pass 2: nested DFX. Pass 1 routed the full CL with one region reserved per RP
+# (pr_seed_reservation.tcl); here pr_subdivide makes each RM an RP inside WRAPPER/CL,
+# reusing pass 1's static placement/routing and implementing only the RPs.
 #   vivado -mode batch -source main_pr_subdivide.tcl -tclargs --cl_dir <dir> --build_tag <tag> \
-#     --pr_module_name <mod> [--cl_name <name>] [--clock_recipes A,B,C,HBM] [--output_dir <dir>]
+#     --pr_module_name <mod[,mod...]> [--cl_name <name>] [--clock_recipes A,B,C,HBM] [--output_dir <dir>]
 
 set script_start_time [clock seconds]
 set scripts_dir [file dirname [file normalize [info script]]]
@@ -15,7 +15,7 @@ source ${scripts_dir}/pr_const_inputs.tcl
 set opts [pr_parse_args $argv {cl_dir build_tag pr_module_name} {cl_name clock_recipes output_dir}]
 set CL_DIR    [dict get $opts cl_dir]
 set TAG       [dict get $opts build_tag]
-set PR_MODULE [dict get $opts pr_module_name]
+set PR_MODULES [pr_split [dict get $opts pr_module_name]]
 set CL        [pr_opt $opts cl_name cl_firesim]
 
 set checkpoints_dir ${CL_DIR}/build/checkpoints
@@ -49,42 +49,53 @@ puts "PR: opening pass-1 routed checkpoint $routed_dcp"
 open_checkpoint $routed_dcp
 
 # Pass 1 missed timing: post-route phys_opt on the still-flat parent before its placement and routing are frozen
-# for pass 2 (DFX/p1_base: -0.228 -> +0.111 ns on an SH_DDR write-data path, trial DFX/p1_physopt).
+# for pass 2 (closed a negative SH_DDR write-data path).
 if {[get_property SLACK [get_timing_paths -max_paths 1 -nworst 1 -setup]] < 0} {
     phys_opt_design -directive AggressiveExplore
     puts "PR: pass-1 post-route phys_opt: WNS=[get_property SLACK [get_timing_paths -max_paths 1 -nworst 1 -setup]]"
 }
 
-set rp_cells [get_cells -hierarchical -filter "REF_NAME == $PR_MODULE" -quiet]
-if {[llength $rp_cells] != 1} {
-    error "PR: expected exactly 1 instance of '$PR_MODULE', found [llength $rp_cells]"
+set rp_paths {}
+set REGIONS {}
+set i 0
+foreach PR_MODULE $PR_MODULES {
+    set rp_cells [get_cells -hierarchical -filter "REF_NAME == $PR_MODULE" -quiet]
+    if {[llength $rp_cells] != 1} {
+        error "PR: expected exactly 1 instance of '$PR_MODULE', found [llength $rp_cells]"
+    }
+    set rp_path [get_property NAME [lindex $rp_cells 0]]
+    if {[regexp {[][*?\\]} $rp_path]} { error "PR: RP path contains glob characters: $rp_path" }
+    puts "PR: subdividing WRAPPER/CL -> $rp_path"
+    # Static routes were built around pass 1's reservation, so the RP goes exactly there.
+    set seed_pb [get_pblocks -quiet pblock_rp_seed_$i]
+    if {[llength $seed_pb] != 1} { error "PR: pass-1 parent has no pblock_rp_seed_$i reservation" }
+    lappend REGIONS [get_property GRID_RANGES $seed_pb]
+    puts "PR: child region $i = [lindex $REGIONS end]"
+    set rp_placed [llength [get_cells -quiet -hierarchical -filter "IS_PRIMITIVE && STATUS != UNPLACED && NAME =~ $rp_path/*"]]
+    puts "PR: parent RP primitives placed=$rp_placed"
+    lappend rp_paths $rp_path
+    incr i
 }
-set rp_path [get_property NAME [lindex $rp_cells 0]]
-if {[regexp {[][*?\\]} $rp_path]} { error "PR: RP path contains glob characters: $rp_path" }
-puts "PR: subdividing WRAPPER/CL -> $rp_path"
-
-# Static routes were built around pass 1's reservation, so the RP goes exactly there.
-set seed_pb [get_pblocks -quiet pblock_prefetcher_seed]
-if {[llength $seed_pb] != 1} { error "PR: pass-1 parent has no pblock_prefetcher_seed reservation" }
-set REGION [get_property GRID_RANGES $seed_pb]
-puts "PR: child region = $REGION"
-set rp_placed [llength [get_cells -quiet -hierarchical -filter "IS_PRIMITIVE && STATUS != UNPLACED && NAME =~ $rp_path/*"]]
-puts "PR: parent RP primitives placed=$rp_placed"
 
 set cell_dcp  ${output_dir}/${CL}.${TAG}.pr_cl_cell.dcp
 set clean_dcp ${output_dir}/${CL}.${TAG}.pr_cl_clean.dcp
 pr_write_clean_cl_cell $cell_dcp $clean_dcp
 open_checkpoint $clean_dcp
-if {[pr_fix_const_rp_inputs [string range $rp_path [string length WRAPPER/CL/] end]] > 0} { write_checkpoint -force $clean_dcp }
+set nconst 0
+foreach rp_path $rp_paths { incr nconst [pr_fix_const_rp_inputs [string range $rp_path [string length WRAPPER/CL/] end]] }
+if {$nconst > 0} { write_checkpoint -force $clean_dcp }
 close_design
 
 # b. subdivide inside the locked AWS shell
 puts "PR: opening AWS shell $shell_dcp"
 open_checkpoint $shell_dcp
 lock_design -level routing
-pr_subdivide -cell WRAPPER/CL -subcells [list $rp_path] $clean_dcp
-if {![get_property HD.RECONFIGURABLE_CONTAINER [get_cells WRAPPER/CL]] || ![get_property HD.RECONFIGURABLE [get_cells $rp_path]]} {
-    error "PR: pr_subdivide did not produce WRAPPER/CL container + RP $rp_path"
+pr_subdivide -cell WRAPPER/CL -subcells $rp_paths $clean_dcp
+if {![get_property HD.RECONFIGURABLE_CONTAINER [get_cells WRAPPER/CL]]} {
+    error "PR: pr_subdivide did not produce a WRAPPER/CL container"
+}
+foreach rp_path $rp_paths {
+    if {![get_property HD.RECONFIGURABLE [get_cells $rp_path]]} { error "PR: pr_subdivide did not make $rp_path an RP" }
 }
 puts "PR: subdivided in [expr {[clock seconds] - $script_start_time}]s"
 
@@ -104,27 +115,45 @@ foreach clk {clk_core clk_spi} {
     if {![llength [get_clocks -quiet $clk]]} { puts "PR: NOTE shell clock $clk not found; SPI timing parity incomplete" }
 }
 
-# c. freeze static, implement the RP only
-set rp_pblock [pr_moat_rp_pblock $rp_path [pr_make_rp_pblock $rp_path $REGION]]
-pr_lock_static_lut_pins $rp_path
-pr_lock_ddr_placement
-pr_unplace_partial_macros $rp_path
-pr_lock_static_except_rp $rp_path
-pr_set_partpin_ranges $rp_path $rp_pblock
+# c. freeze static, implement the RPs only
+set rp_pblocks {}
+set i 0
+foreach rp_path $rp_paths REGION $REGIONS {
+    lappend rp_pblocks [pr_moat_rp_pblock $rp_path [pr_make_rp_pblock $rp_path $REGION $i]]
+    incr i
+}
+set multi_rp [expr {[llength $rp_paths] > 1}]
+if {$multi_rp} {
+    source ${scripts_dir}/pr_multi_impl.tcl
+    set ::ML_RPS $rp_paths
+    ml_lock_static_lut_pins
+    pr_lock_ddr_placement
+    ml_unplace_partial_macros
+    ml_lock_static_except_rps
+} else {
+    set rp_path [lindex $rp_paths 0]
+    pr_lock_static_lut_pins $rp_path
+    pr_lock_ddr_placement
+    pr_unplace_partial_macros $rp_path
+    pr_lock_static_except_rp $rp_path
+}
+foreach rp_path $rp_paths rp_pblock $rp_pblocks { pr_set_partpin_ranges $rp_path $rp_pblock }
 pr_check_ddr_anchors pre_place
 
 write_checkpoint -force ${output_dir}/${CL}.${TAG}.pr_subdivide.pre_place.dcp
 # No opt_design: it regenerates the MIG and unplaces the DDR PHY.
-place_design
+# Multi-RP: -no_psip. PSIP replication adds static cells (e.g. an SLR replica) whose pins can sit on nodes held by
+# fixed static routes (Route 35-341 / 35-7).
+if {$multi_rp} { place_design -no_psip } else { place_design }
 write_checkpoint -force ${output_dir}/${CL}.${TAG}.pr_subdivide.post_place.dcp
 pr_check_placed post_place
 pr_check_ddr_anchors post_place
 
 # Route and gate; on any failure keep the design for debugging.
 if {[catch {
-    pr_route_rp $rp_path $rp_pblock
+    if {$multi_rp} { ml_route_rps $rp_pblocks } else { pr_route_rp [lindex $rp_paths 0] [lindex $rp_pblocks 0] }
 
-    report_utilization -cells [get_cells $rp_path] \
+    report_utilization -cells [get_cells $rp_paths] \
                        -file ${reports_dir}/${CL}.${TAG}.pr_subdivide_utilization.rpt
     report_timing_summary -file ${reports_dir}/${CL}.${TAG}.pr_subdivide_timing.rpt
     report_route_status -file ${reports_dir}/${CL}.${TAG}.pr_subdivide_route_status.rpt
@@ -143,7 +172,7 @@ set nested_dcp ${output_dir}/${CL}.${TAG}.post_route.dcp
 puts "PR: writing subdivided base checkpoint: $nested_dcp"
 write_checkpoint -force $nested_dcp
 
-pr_write_paths ${output_dir}/${CL}.pr_partition_paths.txt [list $PR_MODULE] [list $rp_path]
+pr_write_paths ${output_dir}/${CL}.pr_partition_paths.txt $PR_MODULES $rp_paths
 
 close_design
 puts "PR: subdivide complete in [expr {[clock seconds] - $script_start_time}]s"

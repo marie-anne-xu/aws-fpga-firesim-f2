@@ -45,7 +45,7 @@ foreach child $children {
 }
 puts "PR: cleared $cleared stale partition-pin properties on former nested RP pins"
 
-# Recombine can leave antenna stubs on the CL clock (clockBridge_clocks_0_buffer_O; DFX/p1_base2).
+# Recombine can leave antenna stubs on the CL clock (clockBridge_clocks_0_buffer_O).
 pr_repair_clock_antennas
 pr_check_routed "recombined AWS export"
 pr_check_timing_met "recombined AWS export"

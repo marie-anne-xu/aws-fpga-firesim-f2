@@ -1,6 +1,6 @@
 # Release fixed static routes that hold the site-pin node of a static load still to be routed (Route 35-341 -> 35-8,
-# e.g. clockBridge_clocks_0_enabled_reg_replica/D in builds D/pf3_base2 and DFX/p1_base). Only nets entirely inside
-# WRAPPER/CL are released; shell routing is never touched. From lane D's pr_edge_unfix.tcl, without its band unfix.
+# e.g. clockBridge_clocks_0_enabled_reg_replica/D). Only nets entirely inside WRAPPER/CL are released; shell routing
+# is never touched.
 proc pr_cl_internal_only {nets} {
     set out {}
     foreach n $nets {
@@ -41,19 +41,30 @@ proc pr_release_load_holders {rp} {
 }
 
 # Static nets on INT tiles in a band of $w tiles around the RP box (nets entering the box excluded): unfix (keep routed)
-# so the router may move them. For a retry when a boundary pin at the RP edge is unreachable (Route 35-534/35-8, build
-# AR/ar_b3: bpd boundary drivers at SLICE_X83Y360 with fixed static ftq routes below the edge). From lane D's
-# pr_edge_unfix.tcl, CL-internal nets only.
+# so the router may move them. For a retry when a boundary pin at the RP edge is unreachable (Route 35-534/35-8:
+# boundary drivers at the edge with fixed static routes just outside it). CL-internal nets only.
 proc pr_unfix_edge_static {rp pblock {w 4}} {
     set t0 [clock seconds]
-    set box [pr_rp_int_box $pblock]
-    lassign $box x0 x1 y0 y1
+    set box [pr_rp_area $pblock]
     set names {}
+    if {[lindex $box 0] eq "S"} {
+        # Non-rectangular RP: INT tiles within $w of the footprint, outside it.
+        set fp [lindex $box 1]
+        foreach k [dict keys $fp] {
+            lassign [split $k ,] x y
+            for {set dx -$w} {$dx <= $w} {incr dx} { for {set dy -$w} {$dy <= $w} {incr dy} {
+                if {![dict exists $fp "[expr {$x+$dx}],[expr {$y+$dy}]"]} { lappend names INT_X[expr {$x+$dx}]Y[expr {$y+$dy}] }
+            } }
+        }
+        set names [lsort -unique $names]
+    } else {
+    lassign $box x0 x1 y0 y1
     for {set y [expr {$y0 - $w}]} {$y <= $y1 + $w} {incr y} {
         for {set x [expr {$x0 - $w}]} {$x <= $x1 + $w} {incr x} {
             if {$x >= $x0 && $x <= $x1 && $y >= $y0 && $y <= $y1} continue
             lappend names INT_X${x}Y${y}
         }
+    }
     }
     set tiles [get_tiles -quiet $names]
     set nets [pr_cl_internal_only [pr_releasable [get_nets -quiet -of_objects [get_nodes -quiet -of_objects $tiles]] $rp $box 1]]

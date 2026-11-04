@@ -1,7 +1,5 @@
-# DFX lane: lane D's pr_repair_clock_antennas (lanes/D/builds/d2_overlay pr_depth.tcl), verbatim.
-# After recombining a depth>=2 design the CL clock re-routed for the deepest RP keeps antenna stubs (1 net with
-# routing errors, report_route_status -ignore_cache; trial d2_pass3 s3). Re-routing just that net clears them with
-# timing unchanged (d2_pass3 s5: 256 s, WNS .192/WHS .010, pr_verify vs AWS shell compatible).
+# After pr_recombine the CL clock re-routed for the nested RPs can keep antenna stubs (nets with routing errors in
+# report_route_status -ignore_cache). Re-routing just those nets clears them; timing is unchanged.
 proc pr_repair_clock_antennas {} {
     set st [report_route_status -ignore_cache -return_string]
     set e 0; regexp {# of nets with routing errors\.*\s*:\s*(\d+)} $st -> e

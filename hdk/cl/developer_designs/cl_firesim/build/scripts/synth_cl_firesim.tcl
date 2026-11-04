@@ -288,25 +288,19 @@ report_control_sets -verbose -file $CL_DIR/build/reports/${timestamp}.post_synth
 # Common footer
 source ${HDK_SHELL_DIR}/build/scripts/synth_cl_footer.tcl
 
-# Out-of-context RM synthesis (the footer closed the CL project).
+# Out-of-context RM synthesis (the footer closed the CL project), one Vivado process per RM: a second
+# in-process synth_design segfaulted (NDesC::addModuleName, AR/ar_b6m with 3 RMs).
 if {[pr_enabled]} {
     foreach mod [pr_split [pr_env FIRESIM_PR_MODULE_NAME]] {
         puts "PR: out-of-context synthesis of RM '$mod'"
-        create_project -in_memory -part $DEVICE_TYPE -force
-        set_property XPM_LIBRARIES {XPM_CDC XPM_MEMORY XPM_FIFO} [current_project]
-        read_verilog -sv [glob -nocomplain -directory ${CL_DIR}/design/split-verilog *.sv]
-        # OOC clock must come from an -mode out_of_context xdc (no ports before synth).
-        set ooc_xdc ${CL_DIR}/build/pr_stubs/${mod}_ooc.xdc
-        set ooc_fh [open $ooc_xdc w]
-        puts $ooc_fh "create_clock -name user_clock -period [expr {1000.0 / [pr_env FIRESIM_PR_FREQUENCY 35]}] \[get_ports clock\]"
-        close $ooc_fh
-        read_xdc -mode out_of_context $ooc_xdc
-        synth_design -mode out_of_context -top $mod -part $DEVICE_TYPE -keep_equivalent_registers
-        pr_fix_constant_output_drivers
         set rm_dcp ${checkpoints_dir}/${mod}.${TAG}.rm_post_synth.dcp
-        write_checkpoint -force $rm_dcp
+        if {[catch {exec vivado -mode batch -nojournal -log ${checkpoints_dir}/${mod}.${TAG}.rm_synth.log \
+                -source ${CL_DIR}/build/scripts/synth_cl_firesim_rm.tcl -tclargs --cl_dir $CL_DIR --build_tag $TAG \
+                --pr_module_name $mod --frequency [pr_env FIRESIM_PR_FREQUENCY 35] --device_type $DEVICE_TYPE \
+                >@ stdout 2>@ stderr} err] || ![file exists $rm_dcp]} {
+            error "PR: RM synthesis of '$mod' failed (see ${checkpoints_dir}/${mod}.${TAG}.rm_synth.log): $err"
+        }
         puts "PR: wrote RM checkpoint -> $rm_dcp"
-        close_project
     }
 }
 
